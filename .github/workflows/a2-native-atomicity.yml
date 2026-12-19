@@ -1,0 +1,184 @@
+name: A2 native atomicity run 001
+on:
+  workflow_dispatch:
+    inputs:
+      expected_head:
+        description: Verified sandbox workflow commit SHA
+        required: true
+        type: string
+permissions: {}
+jobs:
+  claim:
+    if: github.repository == 'maximovavs/vaybometer-a2-claim-sandbox' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.sha == inputs.expected_head
+    name: Claim runner ${{ matrix.lane }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [a, b]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TOKEN: ${{ github.token }}
+      LANE: ${{ matrix.lane }}
+    steps:
+      - name: Synthetic ref checks
+        shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import datetime, json, os, re, time, urllib.error, urllib.request
+
+          repo = 'maximovavs/vaybometer-a2-claim-sandbox'
+          api = 'https://api.github.com/repos/' + repo
+          lane = os.environ['LANE']
+          head = os.environ['GITHUB_SHA']
+          root = 'b7315f9d3b5bb0b9d77129666b258a1352e96826'
+          run = os.environ['GITHUB_RUN_ID']
+          ns = 'tags/a2-claim-sandbox/run-001/'
+          race, lost = ns + 'race', ns + 'lost'
+          assert re.fullmatch(r'[0-9a-f]{40}', head) and head != root
+          assert os.environ['GITHUB_REPOSITORY'] == repo
+          assert os.environ['GITHUB_RUN_ATTEMPT'] == '1'
+          cap = 6 if lane == 'a' else 1
+          writes = 0
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          client = urllib.request.build_opener(NoRedirect)
+
+          def req(method, path, payload=None):
+              global writes
+              if method != 'GET':
+                  assert path in {'/git/refs', '/git/refs/' + race}
+                  if method == 'POST':
+                      assert payload['ref'] in {'refs/' + race, 'refs/' + lost}
+                  writes += 1
+                  assert writes <= cap
+                  print('write', lane, writes, method, path, flush=True)
+              r = urllib.request.Request(
+                  api + path, method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={'Authorization': 'Bearer ' + os.environ['TOKEN'],
+                           'Accept': 'application/vnd.github+json',
+                           'Content-Type': 'application/json',
+                           'X-GitHub-Api-Version': '2022-11-28'})
+              try:
+                  with client.open(r, timeout=10) as response:
+                      data = response.read()
+                      return response.status, json.loads(data) if data else {}
+              except urllib.error.HTTPError as e:
+                  try:
+                      return e.code, json.loads(e.read())
+                  except ValueError:
+                      return e.code, {}
+
+          def get(path):
+              status, body = req('GET', path)
+              assert status == 200, ('read failed', path, status)
+              return body
+
+          def ref(name):
+              status, body = req('GET', '/git/ref/' + name)
+              if status == 404:
+                  return None
+              assert status == 200, ('ref read failed', status)
+              assert body['ref'] == 'refs/' + name
+              return body['object']['sha']
+
+          def guards():
+              assert ref('heads/main') == head
+              current = get('/commits/' + head)
+              assert [p['sha'] for p in current['parents']] == [root]
+              assert current['commit']['verification']['verified'] is True
+              listing = get('/rulesets')
+              assert len(listing) == 2
+              targets = {'tag': 'refs/' + ns + '*', 'branch': 'refs/heads/main'}
+              for row in listing:
+                  rules = get('/rulesets/' + str(int(row['id'])))
+                  assert rules['enforcement'] == 'active'
+                  assert rules.get('bypass_actors', []) == []
+                  pattern = targets.pop(rules['target'])
+                  assert rules['conditions']['ref_name'] == {'include': [pattern], 'exclude': []}
+                  assert {r['type'] for r in rules['rules']} == {'update', 'deletion'}
+              assert not targets
+
+          def create(name, sha):
+              return req('POST', '/git/refs', {'ref': 'refs/' + name, 'sha': sha})
+
+          def existing(status, body):
+              return status in {409, 422} and 'already exists' in json.dumps(body).lower()
+
+          def denied(status, body):
+              reason = json.dumps(body).lower()
+              return status in {403, 409, 422} and any(
+                  marker in reason for marker in ('rule violation', 'gh013', 'cannot update', 'cannot delete'))
+
+          guards()
+          assert ref(race) is None and ref(lost) is None
+          run_path = '/actions/runs/' + run
+          metadata = get(run_path)
+          assert metadata['event'] == 'workflow_dispatch' and metadata['head_sha'] == head
+          scheduled = datetime.datetime.fromisoformat(metadata['created_at'].replace('Z','+00:00')).timestamp() + 90
+          assert 2 < scheduled - time.time() <= 90, 'runner missed synchronization window'
+          time.sleep(max(0, scheduled - time.time()))
+          started = time.time()
+          assert 0 <= started - scheduled <= 1
+          target = root if lane == 'a' else head
+          status, body = create(race, target)
+          print('race', lane, 'start', started, 'end', time.time(), 'http', status)
+          assert status == 201 or existing(status, body), ('unexpected race response', status)
+          winner = target if status == 201 else (head if lane == 'a' else root)
+          assert ref(race) == winner and ref(lost) is None
+          guards()
+          if lane == 'b':
+              raise SystemExit(0)
+
+          limit = time.monotonic() + 60
+          while time.monotonic() < limit:
+              jobs = get(run_path + '/jobs')['jobs']
+              other = [j for j in jobs if j['name'] == 'Claim runner b']
+              if len(other) == 1 and other[0]['status'] == 'completed':
+                  assert other[0]['conclusion'] == 'success'
+                  break
+              time.sleep(2)
+          else:
+              raise AssertionError('second runner not verified; no further writes')
+
+          res, obj = create(race, winner)
+          print('duplicate-race http', res)
+          assert existing(res, obj) and ref(race) == winner
+          guards()
+          assert ref(lost) is None
+          def transport_with_simulated_loss():
+              raw, _ = create(lost, head)
+              print('observer received http', raw, '; caller response suppressed')
+              assert raw == 201
+              raise TimeoutError('simulated lost response')
+          can_send = False
+          try:
+              transport_with_simulated_loss()
+          except TimeoutError:
+              print('caller result UNKNOWN; permission to send stays false')
+          assert not can_send and ref(lost) == head
+          guards()
+          res, obj = create(lost, head)
+          print('duplicate-after-loss http', res)
+          assert existing(res, obj) and ref(lost) == head and not can_send
+          guards()
+          replacement = head if winner == root else root
+          res, obj = req('PATCH', '/git/refs/' + race, {'sha': replacement, 'force': True})
+          print('update http', res)
+          assert denied(res, obj) and ref(race) == winner
+          guards()
+          res, obj = req('DELETE', '/git/refs/' + race)
+          print('delete http', res)
+          assert denied(res, obj) and ref(race) == winner and ref(lost) == head
+          guards()
+          tags = get('/git/matching-refs/' + ns)
+          assert {row['ref'] for row in tags} == {'refs/' + race, 'refs/' + lost}
+          assert writes == 6
+          print('PASS: bounded sandbox checks; exclusive creation NOT tested')
+          PY
