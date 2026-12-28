@@ -1,4 +1,5 @@
 name: A2 Cloudflare timing probe
+run-name: A2 Timing ${{ inputs.event_id }}
 on:
   workflow_dispatch:
     inputs:
@@ -41,18 +42,20 @@ jobs:
           assert hashlib.sha256(raw).hexdigest() == event_id
           with tempfile.TemporaryDirectory() as d:
               p = Path(d)
-              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEAa1qv0U7LA4kSWvZe7NJMSZHmwnFk5d0RanF8kXWnjdY=', validate=True))
+              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEAoAiah+bZZV7Qxyhqdzu6DAD29n7byJq/fJxc+LfaSv0=', validate=True))
               (p/'event').write_bytes(raw)
               (p/'sig').write_bytes(bytes.fromhex(sig))
               subprocess.run(['openssl','pkeyutl','-verify','-pubin','-keyform','DER','-inkey',str(p/'pub.der'),'-rawin','-in',str(p/'event'),'-sigfile',str(p/'sig')],check=True,capture_output=True)
           v = json.loads(raw)
-          assert set(v) == {'version','source','probe','repository','ref','scheduled_at','handler_started_at_ms'}
-          assert v['version'] == 1 and v['source'] == 'cloudflare-cron' and v['probe'] == 'a2-timing-probe-001'
+          assert set(v) == {'version','source','probe','repository','ref','scheduled_at','raw_scheduled_time_ms','handler_started_at_ms','cron'}
+          assert v['version'] == 2 and v['source'] == 'cloudflare-cron' and v['probe'] == 'a2-timing-probe-002'
           assert v['repository'] == os.environ['GITHUB_REPOSITORY'] and v['ref'] == 'a2-timing-probe'
           slot = datetime.strptime(v['scheduled_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
           scheduled = int(slot.timestamp()*1000)
-          assert slot.date().isoformat() == '2026-12-28' and slot.second == 0
-          assert type(v['handler_started_at_ms']) is int and scheduled <= v['handler_started_at_ms'] <= scheduled+300000
+          assert scheduled == int('1798483200000') and slot.second == 0
+          assert v['cron'] == f'{slot.minute} {slot.hour} {slot.day} {slot.month} *'
+          assert type(v['raw_scheduled_time_ms']) is int and scheduled <= v['raw_scheduled_time_ms'] < scheduled + 60000
+          assert type(v['handler_started_at_ms']) is int and v['raw_scheduled_time_ms'] <= v['handler_started_at_ms'] < scheduled+300000
           assert v['handler_started_at_ms'] <= started <= scheduled+86400000
-          print('A2_TIMING',json.dumps({'signature':'PASS','event_id':event_id,'scheduled_time_ms':scheduled,'worker_started_at_ms':v['handler_started_at_ms'],'runner_step_started_at_ms':started,'run_id':os.environ['GITHUB_RUN_ID'],'head':os.environ['GITHUB_SHA']}))
+          print('A2_TIMING',json.dumps({'signature':'PASS','event_id':event_id,'canonical_slot_ms':scheduled,'scheduled_time_ms':v['raw_scheduled_time_ms'],'worker_started_at_ms':v['handler_started_at_ms'],'runner_step_started_at_ms':started,'run_id':os.environ['GITHUB_RUN_ID'],'head':os.environ['GITHUB_SHA']}))
           PY
