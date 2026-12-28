@@ -1,0 +1,58 @@
+name: A2 Cloudflare timing probe
+on:
+  workflow_dispatch:
+    inputs:
+      trigger_json:
+        required: true
+        type: string
+      trigger_sig:
+        required: true
+        type: string
+      event_id:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  timing:
+    if: github.repository == 'maximovavs/vaybometer-a2-claim-sandbox' && github.ref == 'refs/heads/a2-timing-probe' && github.actor == 'maximovavs' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      TRIGGER_JSON: ${{ inputs.trigger_json }}
+      TRIGGER_SIG: ${{ inputs.trigger_sig }}
+      EVENT_ID: ${{ inputs.event_id }}
+    steps:
+      - name: Verify synthetic event and measure start
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, hashlib, re, time, base64, tempfile, subprocess
+          from pathlib import Path
+          from datetime import datetime, timezone
+          started = time.time_ns() // 1000000
+          assert os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+          assert os.environ['GITHUB_REPOSITORY'] == 'maximovavs/vaybometer-a2-claim-sandbox'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/a2-timing-probe'
+          assert os.environ['GITHUB_RUN_ATTEMPT'] == '1'
+          raw = os.environ['TRIGGER_JSON'].encode()
+          sig = os.environ['TRIGGER_SIG']
+          event_id = os.environ['EVENT_ID']
+          assert len(raw) < 1024 and re.fullmatch('[a-f0-9]{128}', sig)
+          assert hashlib.sha256(raw).hexdigest() == event_id
+          with tempfile.TemporaryDirectory() as d:
+              p = Path(d)
+              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEAa1qv0U7LA4kSWvZe7NJMSZHmwnFk5d0RanF8kXWnjdY=', validate=True))
+              (p/'event').write_bytes(raw)
+              (p/'sig').write_bytes(bytes.fromhex(sig))
+              subprocess.run(['openssl','pkeyutl','-verify','-pubin','-keyform','DER','-inkey',str(p/'pub.der'),'-rawin','-in',str(p/'event'),'-sigfile',str(p/'sig')],check=True,capture_output=True)
+          v = json.loads(raw)
+          assert set(v) == {'version','source','probe','repository','ref','scheduled_at','handler_started_at_ms'}
+          assert v['version'] == 1 and v['source'] == 'cloudflare-cron' and v['probe'] == 'a2-timing-probe-001'
+          assert v['repository'] == os.environ['GITHUB_REPOSITORY'] and v['ref'] == 'a2-timing-probe'
+          slot = datetime.strptime(v['scheduled_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+          scheduled = int(slot.timestamp()*1000)
+          assert slot.date().isoformat() == '2026-12-28' and slot.second == 0
+          assert type(v['handler_started_at_ms']) is int and scheduled <= v['handler_started_at_ms'] <= scheduled+300000
+          assert v['handler_started_at_ms'] <= started <= scheduled+86400000
+          print('A2_TIMING',json.dumps({'signature':'PASS','event_id':event_id,'scheduled_time_ms':scheduled,'worker_started_at_ms':v['handler_started_at_ms'],'runner_step_started_at_ms':started,'run_id':os.environ['GITHUB_RUN_ID'],'head':os.environ['GITHUB_SHA']}))
+          PY
