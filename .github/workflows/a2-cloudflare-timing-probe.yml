@@ -42,17 +42,19 @@ jobs:
           assert hashlib.sha256(raw).hexdigest() == event_id
           with tempfile.TemporaryDirectory() as d:
               p = Path(d)
-              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEAoAiah+bZZV7Qxyhqdzu6DAD29n7byJq/fJxc+LfaSv0=', validate=True))
+              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEA7V0mhXIX5fc5PIyUWx8owRgQtQjODhERn7EFkoeBjAw=', validate=True))
               (p/'event').write_bytes(raw)
               (p/'sig').write_bytes(bytes.fromhex(sig))
               subprocess.run(['openssl','pkeyutl','-verify','-pubin','-keyform','DER','-inkey',str(p/'pub.der'),'-rawin','-in',str(p/'event'),'-sigfile',str(p/'sig')],check=True,capture_output=True)
           v = json.loads(raw)
-          assert set(v) == {'version','source','probe','repository','ref','scheduled_at','raw_scheduled_time_ms','handler_started_at_ms','cron'}
-          assert v['version'] == 2 and v['source'] == 'cloudflare-cron' and v['probe'] == 'a2-timing-probe-002'
+          assert set(v) == {'version','source','probe','repository','ref','scheduled_at','raw_scheduled_time_ms','handler_started_at_ms','cron','expected_head_sha'}
+          assert v['version'] == 3 and v['source'] == 'cloudflare-cron' and v['probe'] == 'a2-timing-probe-003'
           assert v['repository'] == os.environ['GITHUB_REPOSITORY'] and v['ref'] == 'a2-timing-probe'
+          assert isinstance(v['expected_head_sha'], str) and re.fullmatch('[a-f0-9]{40}', v['expected_head_sha'])
+          assert v['expected_head_sha'] == os.environ['GITHUB_SHA']
           slot = datetime.strptime(v['scheduled_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
           scheduled = int(slot.timestamp()*1000)
-          assert scheduled == int('1798483200000') and slot.second == 0
+          assert scheduled == int('1798637220000') and slot.second == 0
           assert v['cron'] == f'{slot.minute} {slot.hour} {slot.day} {slot.month} *'
           assert type(v['raw_scheduled_time_ms']) is int and scheduled <= v['raw_scheduled_time_ms'] < scheduled + 60000
           assert type(v['handler_started_at_ms']) is int and v['raw_scheduled_time_ms'] <= v['handler_started_at_ms'] < scheduled+300000
