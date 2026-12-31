@@ -42,7 +42,7 @@ jobs:
           assert hashlib.sha256(raw).hexdigest() == event_id
           with tempfile.TemporaryDirectory() as d:
               p = Path(d)
-              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEALq1RnZdTyuT6ty6Oi+H5fGUCEVBkxPTlXNjyEhog++k=', validate=True))
+              (p/'pub.der').write_bytes(base64.b64decode('MCowBQYDK2VwAyEA/lS7p3ESz0Hzc5fqkC5VWb5WOra8icNtpUWetuVObUA=', validate=True))
               (p/'event').write_bytes(raw)
               (p/'sig').write_bytes(bytes.fromhex(sig))
               subprocess.run(['openssl','pkeyutl','-verify','-pubin','-keyform','DER','-inkey',str(p/'pub.der'),'-rawin','-in',str(p/'event'),'-sigfile',str(p/'sig')],check=True,capture_output=True)
@@ -54,7 +54,7 @@ jobs:
           assert v['expected_head_sha'] == os.environ['GITHUB_SHA']
           slot = datetime.strptime(v['scheduled_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
           scheduled = int(slot.timestamp()*1000)
-          assert scheduled == int('1798638600000') and slot.second == 0
+          assert scheduled == int('1798725300000') and slot.second == 0
           assert v['cron'] == f'{slot.minute} {slot.hour} {slot.day} {slot.month} *'
           assert type(v['raw_scheduled_time_ms']) is int and scheduled <= v['raw_scheduled_time_ms'] < scheduled + 60000
           assert type(v['handler_started_at_ms']) is int and v['raw_scheduled_time_ms'] <= v['handler_started_at_ms'] < scheduled+300000
